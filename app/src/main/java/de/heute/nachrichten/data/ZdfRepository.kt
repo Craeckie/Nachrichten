@@ -1,11 +1,17 @@
 package de.heute.nachrichten.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
+import java.time.LocalDate
+import java.time.ZoneId
 
 /**
  * Orchestrates the two-phase resolve, lazily:
- *  - [loadEpisodes] does ONE page fetch (cheap) and caches the short-lived player token.
+ *  - [loadEpisodes] does ONE page fetch (cheap) and caches the short-lived player token. The
+ *    page skips days, so it then probes PTMD (small GETs, concurrently) for the missing ones
+ *    of the last week — see [ZdfClient.fillMissingBroadcasts].
  *  - [resolveStreamUrl] only hits the PTMD API when an episode is actually tapped.
  *
  * All work runs on [Dispatchers.IO]. The token (~2 days TTL) is never persisted; it lives only
@@ -23,8 +29,18 @@ open class ZdfRepository {
         limit: Int = 5,
     ): List<Episode> = withContext(Dispatchers.IO) {
         val html = ZdfClient.fetchPage(pageUrl)
-        apiToken = ZdfClient.extractApiToken(html)
-        ZdfClient.findEpisodes(html, limit)
+        val token = ZdfClient.extractApiToken(html).also { apiToken = it }
+        // Fetch beyond limit: page entries older than the filled-in days must not crowd them out.
+        val pageEpisodes = ZdfClient.findEpisodes(html, limit + LOOKBACK_DAYS)
+        val today = LocalDate.now(ZoneId.of("Europe/Berlin"))
+        val found = ZdfClient.missingBroadcastTemplates(pageEpisodes, today, LOOKBACK_DAYS)
+            .map { t -> async { t.takeIf { ZdfClient.ptmdExists(t, token) } } }
+            .awaitAll().filterNotNull().toSet()
+        ZdfClient.fillMissingBroadcasts(pageEpisodes, today, limit, LOOKBACK_DAYS) { it in found }
+    }
+
+    private companion object {
+        const val LOOKBACK_DAYS = 7
     }
 
     suspend fun resolveStreamUrl(

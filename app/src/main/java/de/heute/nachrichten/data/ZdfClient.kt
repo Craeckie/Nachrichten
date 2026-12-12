@@ -5,6 +5,12 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
+import java.util.Locale
 
 /** Raised for any recoverable failure with a user-facing message (mirror of the script's ExtractError). */
 class ZdfException(message: String) : RuntimeException(message)
@@ -165,6 +171,102 @@ object ZdfClient {
         }
         return episodes
     }
+
+    // --- Broadcasts the page skips -----------------------------------------
+
+    /**
+     * How a daily broadcast's PTMD template is built: `<prefix><YYMMDD>_<HHMM>_sendung_<suffix>/1`.
+     * Derived from a template the page did list, so heute 17:00, DGS etc. work the same way.
+     */
+    data class BroadcastPattern(val prefix: String, val hour: Int, val minute: Int, val suffix: String) {
+        fun templateFor(day: LocalDate): String =
+            prefix + day.format(YYMMDD) + "_%02d%02d_sendung".format(hour, minute) + suffix + "/1"
+
+        fun dayOf(template: String): LocalDate? =
+            broadcastTemplateRegex.matchEntire(template)?.groupValues?.get(2)
+                ?.let { runCatching { LocalDate.parse(it, YYMMDD) }.getOrNull() }
+    }
+
+    private val YYMMDD: DateTimeFormatter = DateTimeFormatter.ofPattern("yyMMdd")
+    private val BERLIN: ZoneId = ZoneId.of("Europe/Berlin")
+    private val broadcastTemplateRegex =
+        Regex("""^(.*/)(\d{6})_(\d{2})(\d{2})_sendung(_[a-z0-9_]+)/[^/]+$""")
+
+    /** The broadcast pattern of [ptmdTemplate], or null if it is not a full broadcast (e.g. a clip). */
+    fun broadcastPattern(ptmdTemplate: String): BroadcastPattern? {
+        val g = broadcastTemplateRegex.matchEntire(ptmdTemplate)?.groupValues ?: return null
+        return BroadcastPattern(g[1], g[3].toInt(), g[4].toInt(), g[5])
+    }
+
+    /**
+     * The Mediathek collection page skips days (Dec 2026: it listed 8 Dec as newest while 9–11 Dec
+     * were online). Probe PTMD by date for [today] and the [lookbackDays]-1 days before it that the
+     * page lacks, add each one that [exists] as a synthesized episode, and return the newest [limit].
+     * A probe that throws only skips its day. Without a recognisable pattern the page list is
+     * returned unchanged.
+     */
+    fun fillMissingBroadcasts(
+        pageEpisodes: List<Episode>,
+        today: LocalDate,
+        limit: Int = 5,
+        lookbackDays: Int = 7,
+        exists: (String) -> Boolean,
+    ): List<Episode> {
+        val pattern = pageEpisodes.firstNotNullOfOrNull { broadcastPattern(it.ptmdTemplate) }
+            ?: return pageEpisodes.take(limit)
+        val found = missingDays(pageEpisodes, today, lookbackDays)
+            .filter { day -> runCatching { exists(pattern.templateFor(day)) }.getOrDefault(false) }
+            .map { day -> synthesizeEpisode(pattern, day) }
+        return (pageEpisodes + found)
+            .sortedByDescending { instantOf(it.date) ?: Long.MIN_VALUE }
+            .take(limit)
+    }
+
+    /**
+     * PTMD templates [fillMissingBroadcasts] will ask about, so a caller can run the probes
+     * concurrently up front and then pass `{ it in found }`.
+     */
+    fun missingBroadcastTemplates(pageEpisodes: List<Episode>, today: LocalDate, lookbackDays: Int = 7): List<String> {
+        val pattern = pageEpisodes.firstNotNullOfOrNull { broadcastPattern(it.ptmdTemplate) } ?: return emptyList()
+        return missingDays(pageEpisodes, today, lookbackDays).map(pattern::templateFor)
+    }
+
+    private fun missingDays(pageEpisodes: List<Episode>, today: LocalDate, lookbackDays: Int): List<LocalDate> {
+        val pattern = pageEpisodes.firstNotNullOfOrNull { broadcastPattern(it.ptmdTemplate) } ?: return emptyList()
+        val covered = pageEpisodes.mapNotNull { pattern.dayOf(it.ptmdTemplate) ?: berlinDay(it.date) }.toSet()
+        return (0 until lookbackDays).map { today.minusDays(it.toLong()) }.filter { it !in covered }
+    }
+
+    private fun synthesizeEpisode(pattern: BroadcastPattern, day: LocalDate): Episode {
+        val template = pattern.templateFor(day)
+        val time = day.atTime(pattern.hour, pattern.minute).atZone(BERLIN).toOffsetDateTime()
+        return Episode(
+            title = "ZDF heute Sendung vom " +
+                day.format(DateTimeFormatter.ofPattern("dd. MMMM yyyy", Locale.GERMAN)),
+            canonical = template.substringAfterLast("/mediathek/").substringBeforeLast('/'),
+            sharingUrl = null,
+            ptmdTemplate = template,
+            vodMediaType = if (pattern.suffix.endsWith("_dgs")) "DGS" else "DEFAULT",
+            date = time.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+        )
+    }
+
+    private fun parseDate(iso: String?): OffsetDateTime? =
+        iso?.let { try { OffsetDateTime.parse(it) } catch (e: DateTimeParseException) { null } }
+
+    private fun instantOf(iso: String?): Long? = parseDate(iso)?.toInstant()?.toEpochMilli()
+
+    private fun berlinDay(iso: String?): LocalDate? =
+        parseDate(iso)?.atZoneSameInstant(BERLIN)?.toLocalDate()
+
+    /** True if PTMD knows [ptmdTemplate] (HTTP 2xx); false on 404 or any other failure. */
+    fun ptmdExists(ptmdTemplate: String, token: String, playerId: String = DEFAULT_PLAYER_ID): Boolean =
+        try {
+            httpGet(API_BASE + ptmdTemplate.replace("{playerId}", playerId), mapOf("Api-Auth" to "Bearer $token"))
+            true
+        } catch (e: ZdfException) {
+            false
+        }
 
     // --- PTMD resolution --------------------------------------------------
 

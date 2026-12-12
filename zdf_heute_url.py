@@ -15,6 +15,8 @@ How it works (plain HTTP, no headless browser needed):
         GET https://api.zdf.de/tmd/2/<playerId>/vod/ptmd/mediathek/<id>/<v>
         Header: Api-Auth: Bearer <apiToken>
      The response lists HLS (.m3u8), progressive MP4 and WebM URLs.
+  5. The page skips days, so newer broadcasts are probed by date-derived id
+     (``<YYMMDD>_1900_sendung_h19``) before falling back to the page's newest.
 
 Stdlib only — no third-party dependencies.
 """
@@ -22,11 +24,13 @@ Stdlib only — no third-party dependencies.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import re
 import sys
 import urllib.error
 import urllib.request
+from zoneinfo import ZoneInfo
 
 DEFAULT_PAGE = "https://www.zdf.de/magazine/heute-19-uhr-102"
 API_BASE = "https://api.zdf.de"
@@ -147,6 +151,47 @@ def find_first_episode(html: str, want_dgs: bool = False) -> dict:
     )
 
 
+_BROADCAST_RE = re.compile(r"^(.*/)(\d{6})_(\d{4})_sendung(_[a-z0-9_]+)/[^/]+$")
+_MONTHS_DE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli",
+              "August", "September", "Oktober", "November", "Dezember"]
+
+
+def find_newer_broadcast(episode: dict, token: str, player_id: str,
+                         lookback_days: int = 7) -> dict:
+    """The Mediathek collection page skips days (Dec 2026: it listed 8 Dec as
+    newest while 9-11 Dec were online). Probe the PTMD API by date for days
+    newer than the page's episode, newest first, and return the first that
+    exists, or the page's episode if none does."""
+    m = _BROADCAST_RE.match(episode["ptmd_template"])
+    if not m:
+        return episode
+    prefix, page_day, hhmm, suffix = m.groups()
+    page_date = dt.datetime.strptime(page_day, "%y%m%d").date()
+    try:
+        today = dt.datetime.now(ZoneInfo("Europe/Berlin")).date()
+    except Exception:  # no tz database on this system: local date is close enough
+        today = dt.date.today()
+    for back in range(lookback_days):
+        day = today - dt.timedelta(days=back)
+        if day <= page_date:
+            break
+        template = f"{prefix}{day:%y%m%d}_{hhmm}_sendung{suffix}/1"
+        try:
+            _http_get(API_BASE + template.replace("{playerId}", player_id),
+                      headers={"Api-Auth": f"Bearer {token}"})
+        except ExtractError:
+            continue  # not published (yet) or not reachable: try the day before
+        return {
+            "title": f"ZDF heute Sendung vom {day.day:02d}. "
+                     f"{_MONTHS_DE[day.month - 1]} {day.year}",
+            "canonical": template.rsplit("/", 2)[1],
+            "sharing_url": None,
+            "ptmd_template": template,
+            "vod_media_type": episode["vod_media_type"],
+        }
+    return episode
+
+
 def fetch_ptmd(ptmd_template: str, token: str, player_id: str) -> dict:
     path = ptmd_template.replace("{playerId}", player_id)
     url = API_BASE + path
@@ -223,6 +268,7 @@ def main(argv: list[str] | None = None) -> int:
         html = fetch_page(args.url)
         token = extract_api_token(html)
         episode = find_first_episode(html, want_dgs=args.dgs)
+        episode = find_newer_broadcast(episode, token, args.player_id)
         ptmd = fetch_ptmd(episode["ptmd_template"], token, args.player_id)
         streams = collect_streams(ptmd)
         if not streams:
